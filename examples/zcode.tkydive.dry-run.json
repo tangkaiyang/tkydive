@@ -1,0 +1,17 @@
+{
+  "mcp": {
+    "servers": {
+      "tkydive": {
+        "type": "stdio",
+        "command": "D:/t30072652/shengtaicangceshi/tkydive/.venv/Scripts/tkydive.exe",
+        "cwd": "D:/t30072652/shengtaicangceshi/tkydive",
+        "env": {
+          "UCC_TKYDIVE__EXECUTE": "false",
+          "UCC_TKYDIVE__VISION__ENABLED": "false",
+          "UCC_LOGGING__CONSOLE": "false"
+        },
+        "enabled": true
+      }
+    }
+  }
+}

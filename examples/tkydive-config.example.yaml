@@ -1,0 +1,20 @@
+# tkydive example configuration (layered on top of the standard UCC config).
+# Copy to config.yaml or merge with an existing config.example.yaml.
+# Defaults are side-effect-free: dry-run, no capture, no network.
+
+tkydive:
+  execute: false              # true = real input via UCC engine; false = dry-run preview
+  fake_desktop: false         # true = offline rehearsal desktop (no OS access at all)
+  screen_width: 1280          # fallback bounds for dry-run/fake desktop
+  screen_height: 800
+  max_steps: 20               # max batch actions and max vision action steps
+  max_duration_s: 120         # max active duration per task (pause time excluded)
+  wait_max_s: 60              # max seconds/timeout for wait actions
+  max_history: 20             # bounded per-task step history and finished task snapshots
+  vision:
+    enabled: false            # explicit opt-in; disabled by default
+    base_url: ""              # required when enabled, e.g. http://127.0.0.1:8000/v1
+    model: ""                 # required when enabled
+    api_key_env: TKYDIVE_VLM_API_KEY   # env var NAME; value is never stored/logged
+    request_timeout_s: 10     # per-request timeout
+    poll_interval_s: 0.1      # capture loop interval

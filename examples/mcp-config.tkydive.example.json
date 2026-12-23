@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "tkydive": {
+      "command": "/absolute/path/to/tkydive/.venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "tkydive",
+        "--config",
+        "/absolute/path/to/tkydive/config.yaml"
+      ],
+      "env": {
+        "UCC_HOME": "C:/Users/you/.tkydive",
+        "UCC_LOGGING__CONSOLE": "false"
+      }
+    }
+  }
+}
