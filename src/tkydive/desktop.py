@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import os
 import sys
 import threading
+import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -69,6 +71,16 @@ def _outcome(success: bool, error: str | None = None, **extra: Any) -> dict:
     return payload
 
 
+def open_url_in_system_browser(url: str) -> bool:
+    """Ask the OS default browser to open a validated URL without a shell."""
+    if sys.platform == "win32":
+        startfile = getattr(os, "startfile", None)
+        if startfile is not None:
+            startfile(url)
+            return True
+    return bool(webbrowser.open(url, new=2, autoraise=False))
+
+
 class Desktop(Protocol):
     """Minimal side-effecting surface used by the scheduler."""
 
@@ -81,6 +93,8 @@ class Desktop(Protocol):
     async def press(self, key: str) -> dict: ...
 
     async def wait_for(self, condition: WaitCondition, timeout_s: float) -> dict: ...
+
+    async def open_url(self, url: str) -> dict: ...
 
     def emergency_stop_triggered(self) -> bool: ...
 
@@ -152,6 +166,19 @@ class EngineDesktop:
         error = None if success else redact_text(str(result.get("detail") or "wait timed out"))
         return _outcome(success, error)
 
+    async def open_url(self, url: str) -> dict:
+        if self.emergency_stop_triggered():
+            return _outcome(False, "emergency stop is engaged")
+        try:
+            opened = await asyncio.to_thread(open_url_in_system_browser, url)
+        except Exception as exc:  # noqa: BLE001 - never echo the URL
+            return _outcome(
+                False, f"failed to open URL in default browser: {type(exc).__name__}"
+            )
+        if not opened:
+            return _outcome(False, "default browser did not accept the URL")
+        return _outcome(True)
+
     def emergency_stop_triggered(self) -> bool:
         return bool(self.engine.stop.triggered)
 
@@ -172,6 +199,7 @@ class FakeDesktop:
         self.typed: list[str] = []
         self.pressed: list[str] = []
         self.waits: list[tuple[str, str | None, float]] = []
+        self.opened_urls: list[str] = []
         self.emergency = False
         self.emergency_reason = ""
         self.on_action: Callable[[str], Any] | None = None
@@ -232,6 +260,14 @@ class FakeDesktop:
             return _outcome(True)
         return _outcome(False, "wait timed out")
 
+    async def open_url(self, url: str) -> dict:
+        await self._hook("open_url")
+        failure = self._take_failure("open_url")
+        if failure:
+            return _outcome(False, failure)
+        self.opened_urls.append(url)
+        return _outcome(True)
+
     def emergency_stop_triggered(self) -> bool:
         return self.emergency
 
@@ -267,6 +303,9 @@ class DryRunDesktop:
         return self._blocked()
 
     async def wait_for(self, condition: WaitCondition, timeout_s: float) -> dict:
+        return self._blocked()
+
+    async def open_url(self, url: str) -> dict:
         return self._blocked()
 
     def emergency_stop_triggered(self) -> bool:

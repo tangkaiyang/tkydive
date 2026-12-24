@@ -4,7 +4,9 @@
 
 # Universal Computer Control MCP
 
-> **中文新入口：`tkydive` 任务队列 MCP 服务** — 复用 UCC 引擎但仅暴露 6 个任务接口，默认 dry-run，真实输入/视觉需显式配置；详见 [tkydive 使用说明](docs/TKYDIVE_USAGE.zh-CN.md)。
+在日常 Edge 或 Chrome 中读取已登录页面，请参阅[可选扩展安装与逐标签授权](docs/EXTENSION.zh-CN.md)。使用独立 Edge 执行批量任务，请参阅[浏览器使用说明](docs/TKYDIVE_USAGE.zh-CN.md)和[本地性能测试](docs/TKYDIVE_TEST_RESULTS.zh-CN.md)。
+
+> **中文新入口：`tkydive` 任务队列 MCP 服务** — 复用 UCC 引擎暴露 6 个任务接口，默认 dry-run，真实输入/视觉需显式配置；支持严格校验的 `open_url` 批次动作；真实执行且安装 `[browser]` 可选依赖时可注册独立的 `tkydive.browser` 浏览器快速路径（专用隔离 Edge，支持 open/tabs/switch/inspect/follow/back/wait_text/scroll，配置 `allow_interaction: true` 后支持 click/fill，以及 1-20 步 fail-fast `batch`）；详见 [tkydive 使用说明](docs/TKYDIVE_USAGE.zh-CN.md) 与项目级 [AGENTS.md](AGENTS.md)。
 
 > **Give your AI agent eyes and hands on any computer.**
 > Observe → understand → act → verify. No browser MCPs. No Playwright. Just real control.
@@ -96,6 +98,7 @@ the best available mechanism is chosen automatically per action.
 | Python | 3.11+ | |
 | Core | `mcp`, `pydantic`, `PyYAML`, `Pillow` | |
 | Input | | `PyAutoGUI` (`[input]`) |
+| Browser fast path | | `Playwright` (`[browser]`) + system Edge (isolated dedicated context) |
 | Windows | | `pywinauto`, `pygetwindow`, `psutil` (`[windows]`) |
 | Linux | | `psutil` (`[linux]`), system `wmctrl`, `xdotool`, `xclip` |
 | Screenshots | | `mss` (`[screenshot]`), `scrot` on X11 |

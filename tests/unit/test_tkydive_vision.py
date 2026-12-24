@@ -20,8 +20,8 @@ from tkydive.manager import (
     STATE_STOPPED,
     TaskManager,
 )
-from tkydive.vision import OpenAICompatibleVisionClient, VisionError
-from universal_computer.config import TkydiveVisionConfig
+from tkydive.vision import OpenAICompatibleVisionClient, VisionError, build_vision_prompt
+from universal_computer.config import AppConfig, TkydiveVisionConfig
 
 TERMINAL = {STATE_COMPLETED, STATE_FAILED, STATE_STOPPED}
 
@@ -62,6 +62,19 @@ class GatedFrameSource:
             await self.gate.wait()
             return self.first
         return self.rest
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class DynamicFrameSource:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.closed = False
+
+    async def capture(self):
+        self.calls += 1
+        return make_frame(f"dynamic-{self.calls}")
 
     async def close(self) -> None:
         self.closed = True
@@ -446,6 +459,7 @@ class TestVisionLoop:
     async def test_invalid_model_actions_are_rejected(self, tmp_path):
         cases = [
             ({"action": "run_command", "command": "calc"}, "vision_invalid_action"),
+            ({"action": "open_url", "url": "https://example.com/secret"}, "vision_invalid_action"),
             ({"action": "click", "x": 5, "y": 5, "extra": 1}, "vision_invalid_action"),
             ({"action": "click", "x": 9999, "y": 5}, "vision_invalid_action"),
             ({"action": "press", "key": "ctrl+r"}, "vision_invalid_action"),
@@ -465,6 +479,7 @@ class TestVisionLoop:
             assert final["stop_reason"] == reason
             assert desktop.clicks == [] and desktop.pressed == []
             assert "calc" not in json.dumps(final)
+            assert "example.com" not in json.dumps(final)
 
     async def test_stop_cancels_in_flight_inference(self, tmp_path):
         cfg = make_config(
@@ -684,3 +699,276 @@ class TestVisionValidation:
                 timeout_s=1.0,
             )
         assert "not configured" in str(info.value)
+
+
+class TestVisionProgressLimits:
+    async def test_dynamic_frames_hit_stale_limit_without_input(self, tmp_path):
+        cfg = make_config(
+            tmp_path,
+            execute=True,
+            vision_enabled=True,
+            poll_interval_s=0.01,
+            max_consecutive_stale=4,
+        )
+        source = DynamicFrameSource()
+        vision = FakeVisionClient(
+            [VisionScriptItem(reply={"action": "click", "x": 1, "y": 1}, delay=0.05)] * 6
+        )
+        desktop = FakeDesktop()
+        manager = TaskManager(
+            cfg, desktop=desktop, frame_source=source, vision_client=vision
+        )
+        started = await manager.start(goal="dynamic screen")
+        final = await wait_terminal(manager, started["task_id"])
+        await wait_condition(lambda: source.closed)
+        assert final["state"] == STATE_FAILED
+        assert final["stop_reason"] == "stale_limit"
+        assert "stale" in (final["error"] or "")
+        assert final["stale_streak"] == 4
+        assert final["stale_discarded"] == 4
+        assert final["inferences"] == 4
+        assert final["step_count"] == 0
+        assert desktop.clicks == []
+        assert vision.max_active == 1
+        assert vision.active == 0
+
+    async def test_same_frame_hits_no_new_frame_timeout(self, tmp_path):
+        cfg = make_config(
+            tmp_path,
+            execute=True,
+            vision_enabled=True,
+            poll_interval_s=0.01,
+            max_frame_wait_s=0.12,
+        )
+        source = FakeFrameSource(make_frame("A"))
+        vision = FakeVisionClient(
+            [VisionScriptItem(reply={"action": "click", "x": 1, "y": 1})]
+        )
+        desktop = FakeDesktop()
+        manager = TaskManager(
+            cfg, desktop=desktop, frame_source=source, vision_client=vision
+        )
+        started = await manager.start(goal="unchanged screen")
+        before = time.monotonic()
+        final = await wait_terminal(manager, started["task_id"])
+        assert time.monotonic() - before < 2.0
+        await wait_condition(lambda: source.closed)
+        assert final["state"] == STATE_FAILED
+        assert final["stop_reason"] == "no_new_frame_timeout"
+        assert "no new frame" in (final["error"] or "")
+        assert final["step_count"] == 1
+        assert final["stale_streak"] == 0
+        assert final["stale_discarded"] == 0
+        assert desktop.clicks == [(1, 1)]
+        assert len(vision.requests) == 1
+
+    async def test_status_reports_phase_no_progress_and_stale_streak(self, tmp_path):
+        cfg = make_config(
+            tmp_path, execute=True, vision_enabled=True, poll_interval_s=0.01
+        )
+        started_event = asyncio.Event()
+        gate = asyncio.Event()
+        source = FakeFrameSource(make_frame("A"))
+        vision = FakeVisionClient(
+            [
+                VisionScriptItem(
+                    reply={"action": "done"}, started=started_event, gate=gate
+                )
+            ]
+        )
+        desktop = FakeDesktop()
+        manager = TaskManager(
+            cfg, desktop=desktop, frame_source=source, vision_client=vision
+        )
+        started = await manager.start(goal="phase test")
+        task_id = started["task_id"]
+        await asyncio.wait_for(started_event.wait(), timeout=1)
+        await asyncio.sleep(0.03)
+        reasoning = await manager.status(task_id)
+        assert reasoning["state"] == "running"
+        assert reasoning["phase"] == "reasoning"
+        assert reasoning["no_progress_s"] >= 0
+        assert reasoning["stale_streak"] == 0
+        paused = await manager.pause(task_id)
+        assert paused["state"] == STATE_PAUSED
+        assert paused["phase"] == "paused"
+        assert (await manager.status(task_id))["phase"] == "paused"
+        assert (await manager.update(task_id, goal="new goal"))["ok"] is True
+        assert (await manager.resume(task_id))["ok"] is True
+        gate.set()
+        final = await wait_terminal(manager, task_id)
+        await wait_condition(lambda: source.closed)
+        assert final["state"] == STATE_COMPLETED
+        assert final["stop_reason"] == "done"
+        assert final["stale_discarded"] >= 1
+        assert final["stale_streak"] == 0
+        assert final["phase"] == "completed"
+        assert [r["goal"] for r in vision.requests] == ["phase test", "new goal"]
+        assert desktop.clicks == []
+
+    async def test_phase_waiting_frame_is_visible(self, tmp_path):
+        cfg = make_config(
+            tmp_path,
+            execute=True,
+            vision_enabled=True,
+            poll_interval_s=0.01,
+            max_frame_wait_s=1.0,
+        )
+        source = FakeFrameSource(None)
+        vision = FakeVisionClient([VisionScriptItem(reply={"action": "done"})])
+        manager = TaskManager(
+            cfg, desktop=FakeDesktop(), frame_source=source, vision_client=vision
+        )
+        started = await manager.start(goal="wait for frame")
+        await wait_condition(
+            lambda: manager._active is not None
+            and manager._active.phase == "waiting_frame"
+        )
+        status = await manager.status(started["task_id"])
+        assert status["phase"] == "waiting_frame"
+        source.set_frame(make_frame("A"))
+        final = await wait_terminal(manager, started["task_id"])
+        assert final["state"] == STATE_COMPLETED
+        assert final["stop_reason"] == "done"
+
+    async def test_pause_does_not_count_toward_frame_wait_timeout(self, tmp_path):
+        cfg = make_config(
+            tmp_path,
+            execute=True,
+            vision_enabled=True,
+            poll_interval_s=0.01,
+            max_frame_wait_s=0.1,
+        )
+        source = FakeFrameSource(make_frame("A"))
+        vision = FakeVisionClient(
+            [
+                VisionScriptItem(reply={"action": "click", "x": 1, "y": 1}),
+                VisionScriptItem(reply={"action": "done"}),
+            ]
+        )
+        desktop = FakeDesktop()
+        manager = TaskManager(
+            cfg, desktop=desktop, frame_source=source, vision_client=vision
+        )
+        started = await manager.start(goal="pause wait")
+        task_id = started["task_id"]
+        await wait_condition(lambda: desktop.clicks == [(1, 1)])
+        await wait_condition(
+            lambda: manager._active is not None
+            and manager._active.phase == "waiting_frame"
+        )
+        assert (await manager.pause(task_id))["state"] == STATE_PAUSED
+        await asyncio.sleep(0.2)
+        status = await manager.status(task_id)
+        assert status["state"] == STATE_PAUSED
+        assert status["phase"] == "paused"
+        source.set_frame(make_frame("B"))
+        assert (await manager.resume(task_id))["ok"] is True
+        final = await wait_terminal(manager, task_id)
+        assert final["state"] == STATE_COMPLETED
+        assert final["stop_reason"] == "done"
+        assert desktop.clicks == [(1, 1)]
+
+    async def test_prompt_context_step_count_and_previous_action_kind(self, tmp_path):
+        cfg = make_config(
+            tmp_path, execute=True, vision_enabled=True, poll_interval_s=0.01
+        )
+        source = FakeFrameSource(make_frame("start"))
+        desktop = FakeDesktop()
+        secret = "secret-input-body"
+        desktop.on_action = lambda name: source.set_frame(make_frame(f"after-{name}"))
+        vision = FakeVisionClient(
+            [
+                VisionScriptItem(reply={"action": "type", "text": secret}),
+                VisionScriptItem(reply={"action": "press", "key": "enter"}),
+                VisionScriptItem(reply={"action": "done"}),
+            ]
+        )
+        manager = TaskManager(
+            cfg, desktop=desktop, frame_source=source, vision_client=vision
+        )
+        started = await manager.start(goal="prompt context")
+        final = await wait_terminal(manager, started["task_id"])
+        await wait_condition(lambda: source.closed)
+        assert final["state"] == STATE_COMPLETED
+        assert [r["step_count"] for r in vision.requests] == [0, 1, 2]
+        assert [r["last_action"] for r in vision.requests] == [None, "type", "press"]
+        assert all(secret not in json.dumps(r) for r in vision.requests)
+        assert secret not in json.dumps(final)
+        prompt = build_vision_prompt(
+            goal="g", width=1280, height=800, step_count=2, last_action="press"
+        )
+        assert "Executed steps so far: 2" in prompt
+        assert "Previous action kind: press" in prompt
+        assert secret not in prompt
+
+    async def test_vision_max_tokens_default_and_configurable(self, monkeypatch):
+        import sys
+        import types
+
+        defaults = TkydiveVisionConfig()
+        assert defaults.max_tokens == 1200
+        assert defaults.max_consecutive_stale == 4
+        assert defaults.max_frame_wait_s == 8.0
+        assert AppConfig().tkydive.vision.max_tokens == 1200
+
+        captured: list[dict] = []
+
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return {"choices": [{"message": {"content": '{"action": "done"}'}}]}
+
+        class FakeAsyncClient:
+            def __init__(self, timeout=None):
+                self.timeout = timeout
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                captured.append({"url": url, "headers": headers, "json": json})
+                return FakeResponse()
+
+        fake_httpx = types.ModuleType("httpx")
+        fake_httpx.AsyncClient = FakeAsyncClient
+        monkeypatch.setitem(sys.modules, "httpx", fake_httpx)
+
+        default_client = OpenAICompatibleVisionClient(
+            TkydiveVisionConfig(
+                enabled=True, base_url="http://127.0.0.1:9/v1", model="m"
+            )
+        )
+        out = await default_client.decide(
+            goal="g",
+            frame=make_frame("A"),
+            screen_size=(1280, 800),
+            timeout_s=1.0,
+            step_count=3,
+            last_action="press",
+        )
+        assert out == '{"action": "done"}'
+        assert captured[-1]["json"]["max_tokens"] == 1200
+        prompt_text = captured[-1]["json"]["messages"][0]["content"][0]["text"]
+        assert "Executed steps so far: 3" in prompt_text
+        assert "Previous action kind: press" in prompt_text
+
+        custom_client = OpenAICompatibleVisionClient(
+            TkydiveVisionConfig(
+                enabled=True,
+                base_url="http://127.0.0.1:9/v1",
+                model="m",
+                max_tokens=2048,
+            )
+        )
+        await custom_client.decide(
+            goal="g",
+            frame=make_frame("B"),
+            screen_size=(1280, 800),
+            timeout_s=1.0,
+        )
+        assert captured[-1]["json"]["max_tokens"] == 2048

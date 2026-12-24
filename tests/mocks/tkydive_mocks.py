@@ -23,6 +23,9 @@ def make_config(
     max_history: int = 20,
     request_timeout_s: float = 5.0,
     poll_interval_s: float = 0.01,
+    max_tokens: int | None = None,
+    max_consecutive_stale: int | None = None,
+    max_frame_wait_s: float | None = None,
     screen_width: int = 1280,
     screen_height: int = 800,
 ) -> AppConfig:
@@ -47,6 +50,12 @@ def make_config(
         cfg.tkydive.vision.model = "fake-vision"
     cfg.tkydive.vision.request_timeout_s = request_timeout_s
     cfg.tkydive.vision.poll_interval_s = poll_interval_s
+    if max_tokens is not None:
+        cfg.tkydive.vision.max_tokens = max_tokens
+    if max_consecutive_stale is not None:
+        cfg.tkydive.vision.max_consecutive_stale = max_consecutive_stale
+    if max_frame_wait_s is not None:
+        cfg.tkydive.vision.max_frame_wait_s = max_frame_wait_s
     return cfg
 
 
@@ -86,6 +95,8 @@ class FakeVisionClient:
         frame: Any,
         screen_size: tuple[int, int],
         timeout_s: float,
+        step_count: int = 0,
+        last_action: str | None = None,
     ) -> Any:
         self.requests.append(
             {
@@ -93,6 +104,8 @@ class FakeVisionClient:
                 "frame_key": frame.key,
                 "screen_size": screen_size,
                 "timeout_s": timeout_s,
+                "step_count": step_count,
+                "last_action": last_action,
             }
         )
         self.active += 1

@@ -54,6 +54,8 @@ ocr-easy = ["easyocr>=1.7"]
 vision = ["opencv-python>=4.8", "numpy>=1.24"]
 # Optional vision-language model provider.
 vlm = ["httpx>=0.27"]
+# Optional native browser fast path (dedicated Edge via Playwright).
+browser = ["playwright>=1.49"]
 # Everything end users typically want on a desktop machine.
 desktop = [
     "universal-computer-control[input,ocr,vision]",

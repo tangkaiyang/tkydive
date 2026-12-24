@@ -1,19 +1,24 @@
 """Strict, whitelisted task actions for tkydive.
 
-Only four side-effecting actions are allowed: click, type, press and wait
-(optionally with a verifiable wait condition). Extra fields, coercion,
-unknown actions and non-whitelisted parameters are rejected by Pydantic's
-strict validation. No arbitrary method names or commands are ever accepted.
+Only five side-effecting actions are allowed: click, type, press, wait
+(optionally with a verifiable wait condition) and open_url (strict http/https
+navigation through the system default browser, batch-only). Extra fields,
+coercion, unknown actions and non-whitelisted parameters are rejected by
+Pydantic's strict validation. No arbitrary method names or commands are ever
+accepted.
 """
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 MAX_TEXT_LENGTH = 10000
 MAX_TARGET_TEXT_LENGTH = 200
+MAX_URL_LENGTH = 2048
 
 _ALLOWED_NAMED_KEYS = frozenset(
     {
@@ -163,12 +168,22 @@ class WaitAction(_StrictModel):
         return self
 
 
+class OpenUrlAction(_StrictModel):
+    action: Literal["open_url"]
+    url: str = Field(min_length=1, max_length=MAX_URL_LENGTH)
+
+    @model_validator(mode="after")
+    def _validate_url(self) -> OpenUrlAction:
+        _validate_open_url(self.url)
+        return self
+
+
 class DoneDecision(_StrictModel):
     action: Literal["done"]
 
 
 Action = Annotated[
-    ClickAction | TypeAction | PressAction | WaitAction,
+    ClickAction | TypeAction | PressAction | WaitAction | OpenUrlAction,
     Field(discriminator="action"),
 ]
 VisionDecision = Annotated[
@@ -184,6 +199,81 @@ def _has_control_chars(text: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
 
 
+def _validate_host(host: str) -> None:
+    if not host or len(host) > 253:
+        raise ValueError("url host is invalid")
+    labels = host.split(".")
+    if any(not label or len(label) > 63 for label in labels):
+        raise ValueError("url host is invalid")
+    for label in labels:
+        if label.startswith("-") or label.endswith("-"):
+            raise ValueError("url host is invalid")
+        if not all((ch.isascii() and ch.isalnum()) or ch == "-" for ch in label):
+            raise ValueError("url host is invalid")
+    if len(labels) == 4 and all(label.isdigit() for label in labels):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            raise ValueError("url host is invalid") from None
+
+
+def _validate_open_url(url: str) -> None:
+    """Accept only strict, plain ASCII http/https URLs without credentials."""
+    if not 1 <= len(url) <= MAX_URL_LENGTH:
+        raise ValueError("url length is out of range")
+    for ch in url:
+        if ord(ch) < 0x21 or ord(ch) > 0x7E:
+            raise ValueError("url must contain only printable ASCII without whitespace")
+        if ch == "\\":
+            raise ValueError("url must not contain backslashes")
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise ValueError("url is not a valid http/https URL") from None
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("url scheme must be http or https")
+    netloc = parsed.netloc
+    if not netloc:
+        raise ValueError("url must include a host")
+    if "@" in netloc or parsed.username is not None or parsed.password is not None:
+        raise ValueError("url must not contain credentials")
+    if parsed.hostname is None:
+        raise ValueError("url must include a host")
+    port_text: str | None = None
+    if netloc.startswith("["):
+        end = netloc.find("]")
+        if end == -1:
+            raise ValueError("url host is invalid")
+        host_text = netloc[1:end]
+        rest = netloc[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError("url host is invalid")
+            port_text = rest[1:]
+        try:
+            ipaddress.IPv6Address(host_text)
+        except ValueError:
+            raise ValueError("url host is invalid") from None
+    else:
+        if netloc.count(":") > 1:
+            raise ValueError("url port is invalid")
+        if ":" in netloc:
+            host_text, port_text = netloc.split(":", 1)
+        else:
+            host_text = netloc
+        _validate_host(host_text)
+    if port_text is not None:
+        if not port_text or not port_text.isascii() or not port_text.isdigit():
+            raise ValueError("url port is invalid")
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise ValueError("url port is invalid")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("url port is invalid") from None
+
+
 _SAFE_LOCATION_PARTS = frozenset(
     {
         "action",
@@ -196,6 +286,7 @@ _SAFE_LOCATION_PARTS = frozenset(
         "timeout_s",
         "kind",
         "title",
+        "url",
     }
 )
 
@@ -356,4 +447,6 @@ def action_summary(action: Any) -> str:
         if action.seconds is not None:
             return f"wait({action.seconds}s)"
         return f"wait({action.condition.kind},timeout={action.timeout_s}s)"
+    if isinstance(action, OpenUrlAction):
+        return "open_url"
     return kind

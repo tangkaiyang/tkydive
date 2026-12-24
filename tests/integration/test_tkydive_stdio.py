@@ -218,3 +218,58 @@ class TestTkydiveStdio:
         )
         assert proc.returncode == 0, proc.stderr
         assert "tkydive" in proc.stdout
+
+    async def test_open_url_dry_run_and_description(self, tmp_path):
+        async def check(session: ClientSession):
+            tools = await session.list_tools()
+            start_tool = next(tool for tool in tools.tools if tool.name == "tkydive.start")
+            description = start_tool.description or ""
+            assert "open_url" in description
+            assert '"action": "open_url"' in description
+            assert "https://example.com/path" in description
+            assert "navigation was requested" in description
+            assert "not that the page loaded" in description
+            status_tool = next(tool for tool in tools.tools if tool.name == "tkydive.status")
+            status_description = status_tool.description or ""
+            assert "phase" in status_description
+            assert "no_progress_s" in status_description
+            assert "stale_streak" in status_description
+
+            url = "https://example.com/secret-stdio-path?token=hidden"
+            started = _payload(
+                await session.call_tool(
+                    "tkydive.start",
+                    {"actions": [{"action": "open_url", "url": url}]},
+                )
+            )
+            assert started["ok"] is True
+            assert started["dry_run"] is True
+            assert url not in json.dumps(started)
+            final = await _poll_terminal(session, started["task_id"])
+            assert final["state"] == "completed"
+            assert final["stop_reason"] == "dry_run"
+            assert final["step_count"] == 1
+            assert final["history"][0]["action"] == "open_url"
+            assert final["history"][0]["summary"] == "open_url"
+            assert url not in json.dumps(final)
+            assert "secret-stdio-path" not in json.dumps(final)
+
+            bad = _payload(
+                await session.call_tool(
+                    "tkydive.start",
+                    {
+                        "actions": [
+                            {
+                                "action": "open_url",
+                                "url": "https://user:pass@example.com/secret-path",
+                            }
+                        ]
+                    },
+                )
+            )
+            assert bad["ok"] is False
+            assert bad["error"]["type"] == "ValidationError"
+            assert "secret-path" not in json.dumps(bad)
+            assert "example.com" not in json.dumps(bad)
+
+        await _with_session(tmp_path, check)

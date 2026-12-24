@@ -8,6 +8,7 @@ from tkydive.models import (
     ActionValidationError,
     ClickAction,
     DoneDecision,
+    OpenUrlAction,
     PressAction,
     TypeAction,
     VisionProtocolError,
@@ -139,6 +140,74 @@ class TestActionModels:
         assert secret not in action_summary(parse_action({"action": "type", "text": secret}))
         assert secret not in action_summary(parse_action({"action": "click", "text": secret}))
         assert action_summary(parse_action({"action": "click", "x": 3, "y": 4})) == "click(3,4)"
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://example.com",
+            "http://localhost:8000/path?q=1#frag",
+            "https://127.0.0.1:9/v1",
+            "http://[::1]:8080/x",
+        ],
+    )
+    def test_open_url_valid_and_summary_hides_url(self, url):
+        action = parse_action({"action": "open_url", "url": url})
+        assert isinstance(action, OpenUrlAction)
+        assert action.url == url
+        summary = action_summary(action)
+        assert summary == "open_url"
+        assert url not in summary
+        assert "example" not in summary
+        plan = parse_actions(
+            [{"action": "open_url", "url": url}, {"action": "wait", "seconds": 0.1}],
+            max_steps=2,
+        )
+        assert isinstance(plan[0], OpenUrlAction)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"action": "open_url", "url": "ftp://example.com/file"},
+            {"action": "open_url", "url": "file:///etc/passwd"},
+            {"action": "open_url", "url": "javascript:alert(1)"},
+            {"action": "open_url", "url": "//example.com/path"},
+            {"action": "open_url", "url": "https://user:pass@example.com/"},
+            {"action": "open_url", "url": "https://user@example.com/"},
+            {"action": "open_url", "url": "https://example.com:99999/"},
+            {"action": "open_url", "url": "https://example.com:0/"},
+            {"action": "open_url", "url": "https://example.com:abc/"},
+            {"action": "open_url", "url": "https://example.com:/"},
+            {"action": "open_url", "url": "https://example.com\\@evil.com/"},
+            {"action": "open_url", "url": "https://example.com/a b"},
+            {"action": "open_url", "url": "https://example.com/a\tb"},
+            {"action": "open_url", "url": "https://example.com/a\nb"},
+            {"action": "open_url", "url": "https://example.com/\x00"},
+            {"action": "open_url", "url": "https://example.com/\u00e9"},
+            {"action": "open_url", "url": "https://exa_mple.com/"},
+            {"action": "open_url", "url": "https://-bad.example.com/"},
+            {"action": "open_url", "url": "http://999.999.999.999/"},
+            {"action": "open_url", "url": "http:///path"},
+            {"action": "open_url", "url": ""},
+            {"action": "open_url", "url": 123},
+            {"action": "open_url", "url": "https://example.com/secret", "extra": 1},
+            {"action": "open_url", "url": "https://example.com/secret", "target": "x"},
+            {"action": "open_url"},
+        ],
+    )
+    def test_open_url_rejects_unsafe_inputs_without_echo(self, payload):
+        secret = "https://example.com/secret"
+        with pytest.raises(ActionValidationError) as info:
+            parse_action(payload)
+        assert secret not in info.value.message
+        assert "example.com" not in info.value.message
+
+    def test_vision_decision_rejects_open_url(self):
+        secret = "https://example.com/vision-secret"
+        with pytest.raises(VisionProtocolError) as info:
+            parse_vision_decision({"action": "open_url", "url": secret})
+        assert info.value.message
+        assert secret not in info.value.message
+        assert "example.com" not in info.value.message
 
 
 class TestVisionDecisionParsing:

@@ -10,8 +10,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from contextlib import asynccontextmanager
 from typing import Any
 
+from tkydive.browser import (
+    BrowserController,
+    browser_tool_enabled,
+    playwright_available,
+)
 from tkydive.desktop import (
     Desktop,
     DryRunDesktop,
@@ -27,7 +33,11 @@ from tkydive.desktop import (
     make_frame,
 )
 from tkydive.manager import TaskManager
-from tkydive.mcp_tools import install_argument_guard, register_task_tools
+from tkydive.mcp_tools import (
+    install_argument_guard,
+    register_browser_tool,
+    register_task_tools,
+)
 from tkydive.vision import OpenAICompatibleVisionClient, VisionClient
 from universal_computer.config import AppConfig, load_config
 from universal_computer.core.bootstrap import build_default_engine
@@ -114,19 +124,62 @@ def create_tkydive_app(
         manager = build_task_manager(cfg)
     persistence = PersistenceManager(cfg.persistence)
     setup_logging(cfg.logging, persistence.home)
+    browser_controller: BrowserController | None = None
+    browser_enabled = browser_tool_enabled(cfg)
+    if browser_enabled:
+        browser_controller = BrowserController(cfg.tkydive.browser, manager)
+    elif (
+        cfg.tkydive.execute
+        and not cfg.tkydive.fake_desktop
+        and cfg.tkydive.browser.enabled
+        and not playwright_available()
+    ):
+        logger.warning("tkydive.browser is disabled: playwright is not installed")
+
+    @asynccontextmanager
+    async def lifespan(_app: Any):
+        try:
+            yield
+        finally:
+            if browser_controller is not None:
+                try:
+                    await browser_controller.shutdown()
+                except Exception:  # noqa: BLE001 - cleanup must not mask exit
+                    pass
+
     app = FastMCP(
         name="tkydive",
         instructions=(
             "tkydive is a queued desktop task service. Use tkydive.start with a "
             "bounded actions list or a vision goal, then poll tkydive.status with "
             "the returned task ID. Use pause/resume/update/stop strictly by task ID. "
-            "Dry-run is the default; real input needs local opt-in."
+            "When registered, tkydive.browser controls an isolated dedicated Edge "
+            "instance for DOM-based web navigation. Dry-run is the default; real "
+            "input needs local opt-in."
         ),
+        lifespan=lifespan,
     )
     register_task_tools(app, manager)
-    install_argument_guard(app)
+    if browser_controller is not None:
+        register_browser_tool(app, browser_controller)
+    install_argument_guard(
+        app,
+        browser_enabled=browser_controller is not None,
+        browser_allow_interaction=bool(cfg.tkydive.browser.allow_interaction),
+    )
 
     original_run = app.run
+
+    async def _cleanup() -> None:
+        if browser_controller is not None:
+            try:
+                await browser_controller.shutdown()
+            except Exception:  # noqa: BLE001 - cleanup must not mask exit
+                pass
+        try:
+            await manager.shutdown()
+        except Exception:  # noqa: BLE001 - cleanup must not mask exit
+            pass
 
     def run_with_cleanup(*args: Any, **kwargs: Any) -> None:
         try:
@@ -136,13 +189,14 @@ def create_tkydive_app(
                 asyncio.get_running_loop()
             except RuntimeError:
                 try:
-                    asyncio.run(manager.shutdown())
+                    asyncio.run(_cleanup())
                 except Exception:  # noqa: BLE001 - cleanup must not mask exit
                     pass
             else:  # pragma: no cover - unexpected loop reuse
-                asyncio.ensure_future(manager.shutdown())
+                asyncio.ensure_future(_cleanup())
 
     app.run = run_with_cleanup  # type: ignore[method-assign]
+    app.tkydive_browser = browser_controller  # type: ignore[attr-defined]
     return app
 
 

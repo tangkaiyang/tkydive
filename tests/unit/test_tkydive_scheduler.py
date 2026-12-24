@@ -790,3 +790,206 @@ class TestEngineIntegration:
         assert seen["thread"] != main_thread
         assert (frame.width, frame.height) == (1280, 800)
         assert frame.data.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+class BoomUrlDesktop(FakeDesktop):
+    async def open_url(self, url: str) -> dict:
+        raise AssertionError("dry-run must not call desktop.open_url")
+
+
+class LeakyUrlDesktop(FakeDesktop):
+    async def open_url(self, url: str) -> dict:
+        return {"success": False, "error": f"failed to open {url}"}
+
+
+class TestOpenUrlAction:
+    async def test_dry_run_open_url_no_desktop_call_and_hides_url(self, tmp_path):
+        cfg = make_config(tmp_path, execute=False)
+        desktop = BoomUrlDesktop()
+        manager = TaskManager(cfg, desktop=desktop)
+        url = "https://example.com/secret-dry-run"
+        started = await manager.start(actions=[{"action": "open_url", "url": url}])
+        assert started["ok"] is True
+        assert started["dry_run"] is True
+        final = await wait_terminal(manager, started["task_id"])
+        assert final["state"] == STATE_COMPLETED
+        assert final["stop_reason"] == "dry_run"
+        assert final["step_count"] == 1
+        assert final["history"][0]["action"] == "open_url"
+        assert final["history"][0]["summary"] == "open_url"
+        assert final["history"][0].get("dry_run") is True
+        serialized = json.dumps(final)
+        assert url not in serialized
+        assert "secret-dry-run" not in serialized
+        status = await manager.status(started["task_id"])
+        assert url not in json.dumps(status)
+
+    async def test_fake_desktop_open_url_no_os_call(self, tmp_path, monkeypatch):
+        import tkydive.desktop as desktop_module
+
+        def forbidden(url):
+            raise AssertionError("fake desktop must not call the OS browser")
+
+        monkeypatch.setattr(desktop_module, "open_url_in_system_browser", forbidden)
+        cfg = make_config(tmp_path, execute=True)
+        desktop = FakeDesktop()
+        manager = TaskManager(cfg, desktop=desktop)
+        url = "https://example.com/fake"
+        started = await manager.start(actions=[{"action": "open_url", "url": url}])
+        final = await wait_terminal(manager, started["task_id"])
+        assert final["state"] == STATE_COMPLETED
+        assert final["stop_reason"] == "completed"
+        assert desktop.opened_urls == [url]
+        assert final["history"][0]["summary"] == "open_url"
+        assert url not in json.dumps(final)
+
+    async def test_start_rejects_bad_open_url_without_echo(self, tmp_path):
+        cfg = make_config(tmp_path, execute=False)
+        manager = TaskManager(cfg, desktop=FakeDesktop())
+        for url in [
+            "ftp://example.com/secret",
+            "https://user:pass@example.com/secret",
+            "https://example.com:99999/secret",
+            "https://example.com/secret path",
+        ]:
+            result = await manager.start(actions=[{"action": "open_url", "url": url}])
+            assert result["ok"] is False
+            assert result["error"]["type"] == "ValidationError"
+            assert "secret" not in json.dumps(result)
+            assert "example.com" not in json.dumps(result)
+
+    async def test_open_url_respects_pause_update_stop_and_emergency(self, tmp_path):
+        cfg = make_config(tmp_path, execute=True, max_steps=5)
+        desktop = FakeDesktop()
+        manager = TaskManager(cfg, desktop=desktop)
+        started = await manager.start(
+            actions=[
+                {"action": "wait", "seconds": 5},
+                {"action": "open_url", "url": "https://old.example.com/"},
+            ]
+        )
+        task_id = started["task_id"]
+        await asyncio.sleep(0.05)
+        assert (await manager.pause(task_id))["state"] == STATE_PAUSED
+        updated = await manager.update(
+            task_id, actions=[{"action": "open_url", "url": "https://new.example.com/"}]
+        )
+        assert updated["ok"] is True and updated["state"] == STATE_PAUSED
+        assert (await manager.resume(task_id))["ok"] is True
+        final = await wait_terminal(manager, task_id)
+        assert final["state"] == STATE_COMPLETED
+        assert desktop.opened_urls == ["https://new.example.com/"]
+        assert "old.example.com" not in json.dumps(final)
+        assert "new.example.com" not in json.dumps(final)
+
+        started2 = await manager.start(
+            actions=[
+                {"action": "wait", "seconds": 5},
+                {"action": "open_url", "url": "https://blocked.example.com/"},
+            ]
+        )
+        await asyncio.sleep(0.05)
+        stopped = await manager.stop(started2["task_id"])
+        assert stopped["state"] == STATE_STOPPED
+        assert stopped["stop_reason"] == "user_stop"
+        assert desktop.opened_urls == ["https://new.example.com/"]
+
+        desktop.emergency = True
+        blocked = await manager.start(
+            actions=[{"action": "open_url", "url": "https://blocked2.example.com/"}]
+        )
+        assert blocked["ok"] is False
+        assert blocked["error"]["type"] == "EmergencyStopEngaged"
+        assert desktop.opened_urls == ["https://new.example.com/"]
+
+    async def test_open_url_desktop_error_redacts_url(self, tmp_path):
+        cfg = make_config(tmp_path, execute=True)
+        desktop = LeakyUrlDesktop()
+        manager = TaskManager(cfg, desktop=desktop)
+        url = "https://example.com/secret-token-123"
+        started = await manager.start(actions=[{"action": "open_url", "url": url}])
+        final = await wait_terminal(manager, started["task_id"])
+        assert final["state"] == STATE_FAILED
+        assert final["stop_reason"] == "step_failed"
+        assert url not in json.dumps(final)
+        assert "example.com" not in json.dumps(final)
+        assert "secret-token-123" not in json.dumps(final)
+        assert "[REDACTED]" in (final["error"] or "")
+
+    async def test_open_url_helper_uses_startfile_or_webbrowser_without_shell(
+        self, monkeypatch
+    ):
+        import tkydive.desktop as desktop_module
+
+        captured: list[tuple[str, str]] = []
+        monkeypatch.setattr(desktop_module.sys, "platform", "win32")
+        monkeypatch.setattr(
+            desktop_module.os,
+            "startfile",
+            lambda url: captured.append(("startfile", url)),
+            raising=False,
+        )
+        assert desktop_module.open_url_in_system_browser("https://example.com") is True
+        assert captured == [("startfile", "https://example.com")]
+
+        monkeypatch.setattr(desktop_module.sys, "platform", "linux")
+        monkeypatch.setattr(
+            desktop_module.webbrowser,
+            "open",
+            lambda url, new=0, autoraise=False: (captured.append(("webbrowser", url)) or True),
+        )
+        assert desktop_module.open_url_in_system_browser("https://example.com/b") is True
+        assert captured[-1] == ("webbrowser", "https://example.com/b")
+        monkeypatch.setattr(
+            desktop_module.webbrowser, "open", lambda *args, **kwargs: False
+        )
+        assert desktop_module.open_url_in_system_browser("https://example.com/c") is False
+
+    async def test_engine_desktop_open_url_uses_safe_api_and_reports_failure(
+        self, tmp_path, monkeypatch, config, mocks
+    ):
+        import tkydive.desktop as desktop_module
+
+        cfg = config
+        cfg.tkydive.execute = True
+        engine = build_engine(cfg, mocks)
+        desktop = EngineDesktop(engine)
+        manager = TaskManager(cfg, desktop=desktop, engine=engine)
+        url = "https://example.com/path?token=secret-value"
+        calls: list[str] = []
+
+        def fake_open(target: str) -> bool:
+            calls.append(target)
+            return True
+
+        monkeypatch.setattr(desktop_module, "open_url_in_system_browser", fake_open)
+        started = await manager.start(actions=[{"action": "open_url", "url": url}])
+        final = await wait_terminal(manager, started["task_id"])
+        assert final["state"] == STATE_COMPLETED
+        assert final["stop_reason"] == "completed"
+        assert calls == [url]
+        assert final["history"][0]["summary"] == "open_url"
+        assert url not in json.dumps(final)
+
+        monkeypatch.setattr(
+            desktop_module, "open_url_in_system_browser", lambda target: False
+        )
+        started2 = await manager.start(actions=[{"action": "open_url", "url": url}])
+        final2 = await wait_terminal(manager, started2["task_id"])
+        assert final2["state"] == STATE_FAILED
+        assert final2["stop_reason"] == "step_failed"
+        assert "default browser" in (final2["error"] or "")
+        assert url not in json.dumps(final2)
+
+        def boom(target: str) -> bool:
+            raise RuntimeError(f"leaked {target}")
+
+        monkeypatch.setattr(desktop_module, "open_url_in_system_browser", boom)
+        started3 = await manager.start(actions=[{"action": "open_url", "url": url}])
+        final3 = await wait_terminal(manager, started3["task_id"])
+        assert final3["state"] == STATE_FAILED
+        assert final3["stop_reason"] == "step_failed"
+        assert "RuntimeError" in (final3["error"] or "")
+        assert url not in json.dumps(final3)
+        assert "secret-value" not in json.dumps(final3)
+        await manager.shutdown()

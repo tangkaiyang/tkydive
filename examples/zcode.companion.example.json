@@ -1,0 +1,19 @@
+{
+  "mcp": {
+    "servers": {
+      "tkydive-companion": {
+        "type": "stdio",
+        "command": "C:/Users/you/tkydive/.venv/Scripts/python.exe",
+        "args": [
+          "-m",
+          "tkydive.companion"
+        ],
+        "cwd": "C:/Users/you/tkydive",
+        "env": {
+          "PYTHONPATH": "C:/Users/you/tkydive/src"
+        },
+        "enabled": true
+      }
+    }
+  }
+}

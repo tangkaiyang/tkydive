@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import inspect
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
@@ -21,6 +22,7 @@ from tkydive.models import (
     ActionValidationError,
     ClickAction,
     DoneDecision,
+    OpenUrlAction,
     PressAction,
     TypeAction,
     VisionProtocolError,
@@ -43,6 +45,12 @@ STATE_COMPLETED = "completed"
 STATE_FAILED = "failed"
 STATE_STOPPED = "stopped"
 TERMINAL_STATES = frozenset({STATE_COMPLETED, STATE_FAILED, STATE_STOPPED})
+
+PHASE_STARTING = "starting"
+PHASE_WAITING_FRAME = "waiting_frame"
+PHASE_REASONING = "reasoning"
+PHASE_EXECUTING = "executing"
+PHASE_PAUSED = "paused"
 
 
 @dataclass
@@ -70,6 +78,10 @@ class Task:
     last_submitted_key: tuple | None = None
     inferences: int = 0
     stale_discarded: int = 0
+    stale_streak: int = 0
+    phase: str = PHASE_STARTING
+    last_action_kind: str | None = None
+    last_progress_elapsed: float = 0.0
     worker: asyncio.Task | None = None
     vision_capture_task: asyncio.Task | None = None
 
@@ -122,6 +134,7 @@ class TaskManager:
         self._finished: OrderedDict[str, dict] = OrderedDict()
         self._shutdown = False
         self._esc_started = False
+        self._browser_ops = 0
         self._tick_s = 0.02
         self._now = time.monotonic
         self._start_lock = asyncio.Lock()
@@ -142,6 +155,8 @@ class TaskManager:
                 f"task {self._active.id} is still {self._active.state}",
                 active_task_id=self._active.id,
             )
+        if self._browser_ops > 0:
+            return _error("BusyError", "browser operation is in progress")
         if self.desktop.emergency_stop_triggered():
             return _error(
                 "EmergencyStopEngaged",
@@ -221,7 +236,9 @@ class TaskManager:
         self._accumulate_elapsed(task)
         task.active_since = None
         task.state = STATE_PAUSED
+        task.phase = PHASE_PAUSED
         task.version += 1  # invalidate in-flight capturing/planning results
+        task.stale_streak = 0
         task.latest_frame = None
         return {"ok": True, **self._status_payload(task)}
 
@@ -233,6 +250,9 @@ class TaskManager:
             return _error("InvalidState", f"task is {task.state}, not paused")
         task.state = STATE_RUNNING
         task.active_since = self._now()
+        task.phase = PHASE_WAITING_FRAME if task.kind == "vision" else PHASE_EXECUTING
+        task.stale_streak = 0
+        self._mark_progress(task)
         return {"ok": True, **self._status_payload(task)}
 
     async def update(self, task_id: Any, actions: Any = None, goal: Any = None) -> dict:
@@ -286,6 +306,7 @@ class TaskManager:
             return _error("InvalidState", "task changed while updating")
         task.plan_generation += 1
         task.version += 1
+        task.stale_streak = 0
         task.latest_frame = None
         return {"ok": True, **self._status_payload(task)}
 
@@ -308,6 +329,42 @@ class TaskManager:
         if task.state not in TERMINAL_STATES:
             self._finalize(task, STATE_STOPPED, task.stop_code or "user_stop")
         return {"ok": True, **self._status_payload(task)}
+
+    # ------------------------------------------------------------------
+    # Browser tool mutual exclusion (browser ops never overlap desktop tasks)
+    # ------------------------------------------------------------------
+    def has_active_task(self) -> bool:
+        return self._active is not None and self._active.state not in TERMINAL_STATES
+
+    def emergency_stop_engaged(self) -> bool:
+        return bool(self.desktop.emergency_stop_triggered())
+
+    async def begin_browser_operation(self) -> dict | None:
+        """Reserve the shared execution slot for one browser operation."""
+        async with self._start_lock:
+            if self._shutdown:
+                return _error("ShutdownError", "tkydive is shutting down")
+            if self.has_active_task():
+                assert self._active is not None
+                return _error(
+                    "BusyError",
+                    f"task {self._active.id} is still {self._active.state}",
+                    active_task_id=self._active.id,
+                )
+            if self._browser_ops > 0:
+                return _error("BusyError", "browser operation is already in progress")
+            if self.desktop.emergency_stop_triggered():
+                return _error(
+                    "EmergencyStopEngaged",
+                    "emergency stop is engaged; reset it manually before browser actions",
+                )
+            self._browser_ops += 1
+            return None
+
+    async def end_browser_operation(self) -> None:
+        async with self._start_lock:
+            if self._browser_ops > 0:
+                self._browser_ops -= 1
 
     def notify_esc(self) -> None:
         """Engage the UCC emergency stop and abort the active task (Esc)."""
@@ -483,6 +540,7 @@ class TaskManager:
         while True:
             if not await self._wait_until_runnable(task):
                 return
+            task.phase = PHASE_EXECUTING
             actions = task.actions or []
             if task.next_index >= len(actions):
                 reason = "dry_run" if task.dry_run else "completed"
@@ -578,8 +636,13 @@ class TaskManager:
     async def _vision_decision_loop(self, task: Task) -> None:
         assert self.vision_client is not None
         while True:
+            if task.state == STATE_PAUSED:
+                task.phase = PHASE_PAUSED
+            elif task.state == STATE_RUNNING:
+                task.phase = PHASE_WAITING_FRAME
             if not await self._wait_until_runnable(task):
                 return
+            task.phase = PHASE_WAITING_FRAME
             frame = await self._wait_for_new_frame(task)
             if frame is None:
                 return
@@ -595,6 +658,7 @@ class TaskManager:
             plan_gen = task.plan_generation
             task.last_submitted_key = (version, frame.key)
             task.inferences += 1
+            task.phase = PHASE_REASONING
             timeout_s = float(self.tk.vision.request_timeout_s)
             remaining = self.tk.max_duration_s - self._elapsed(task)
             if remaining <= 0:
@@ -607,14 +671,18 @@ class TaskManager:
                 return
             effective_timeout = min(timeout_s, remaining)
             duration_limited = remaining <= timeout_s
+            decide_kwargs: dict[str, Any] = {
+                "goal": task.goal or "",
+                "frame": frame,
+                "screen_size": task.screen_size or (0, 0),
+                "timeout_s": effective_timeout,
+            }
+            if _client_accepts_prompt_context(self.vision_client):
+                decide_kwargs["step_count"] = task.step_count
+                decide_kwargs["last_action"] = task.last_action_kind
             try:
                 raw = await asyncio.wait_for(
-                    self.vision_client.decide(
-                        goal=task.goal or "",
-                        frame=frame,
-                        screen_size=task.screen_size or (0, 0),
-                        timeout_s=effective_timeout,
-                    ),
+                    self.vision_client.decide(**decide_kwargs),
                     timeout=effective_timeout,
                 )
             except TimeoutError:
@@ -665,6 +733,15 @@ class TaskManager:
             latest = task.latest_frame
             if latest is None or latest.key != frame.key:
                 task.stale_discarded += 1
+                task.stale_streak += 1
+                if task.stale_streak >= self.tk.vision.max_consecutive_stale:
+                    self._finalize(
+                        task,
+                        STATE_FAILED,
+                        "stale_limit",
+                        f"vision results became stale {task.stale_streak} times in a row",
+                    )
+                    return
                 continue
             if task.screen_size is not None and (latest.width, latest.height) != task.screen_size:
                 self._finalize(
@@ -679,7 +756,9 @@ class TaskManager:
             except VisionProtocolError as exc:
                 self._finalize(task, STATE_FAILED, "vision_invalid_action", exc.message)
                 return
+            task.stale_streak = 0
             if isinstance(decision, DoneDecision):
+                self._mark_progress(task)
                 self._finalize(task, STATE_COMPLETED, "done")
                 return
             invalid = self._validate_action(decision, task.screen_size)
@@ -696,6 +775,7 @@ class TaskManager:
             if task.version != version or task.plan_generation != plan_gen:
                 task.stale_discarded += 1
                 continue
+            task.phase = PHASE_EXECUTING
             started = self._now()
             result = await self._execute_action(task, decision, version, plan_gen)
             duration_ms = round((self._now() - started) * 1000.0, 1)
@@ -715,6 +795,7 @@ class TaskManager:
                 return
 
     async def _wait_for_new_frame(self, task: Task) -> Frame | None:
+        wait_started = self._elapsed(task)
         while True:
             if not await self._wait_until_runnable(task):
                 return None
@@ -722,7 +803,16 @@ class TaskManager:
             if frame is not None:
                 key = (task.version, frame.key)
                 if key != task.last_submitted_key:
+                    self._mark_progress(task)
                     return frame
+            if self._elapsed(task) - wait_started >= self.tk.vision.max_frame_wait_s:
+                self._finalize(
+                    task,
+                    STATE_FAILED,
+                    "no_new_frame_timeout",
+                    f"no new frame arrived within {self.tk.vision.max_frame_wait_s}s",
+                )
+                return None
             await asyncio.sleep(self._tick_s)
 
     # ------------------------------------------------------------------
@@ -766,6 +856,8 @@ class TaskManager:
                 result = await self.desktop.type_text(action.text)
             elif isinstance(action, PressAction):
                 result = await self.desktop.press(action.key)
+            elif isinstance(action, OpenUrlAction):
+                result = await self.desktop.open_url(action.url)
             else:
                 result = {"success": False, "error": "unsupported action"}
         except asyncio.CancelledError:
@@ -906,6 +998,7 @@ class TaskManager:
         self._accumulate_elapsed(task)
         task.active_since = None
         task.state = state
+        task.phase = state
         task.stop_reason = stop_reason
         task.error = self._sanitize_error(error) if error else None
         if self._active is task:
@@ -930,6 +1023,9 @@ class TaskManager:
         if task.active_since is not None:
             total += max(0.0, self._now() - task.active_since)
         return max(0.0, total)
+
+    def _mark_progress(self, task: Task) -> None:
+        task.last_progress_elapsed = self._elapsed(task)
 
     def _require_active(self, task_id: Any) -> tuple[Task | None, dict | None]:
         if not _valid_task_id(task_id):
@@ -959,6 +1055,8 @@ class TaskManager:
         if result.get("error"):
             entry["error"] = self._sanitize_error(result.get("error"), action)
         task.history.append(entry)
+        task.last_action_kind = action_name(action)
+        self._mark_progress(task)
 
     def _status_payload(self, task: Task) -> dict:
         return {
@@ -976,8 +1074,13 @@ class TaskManager:
             "stop_reason": task.stop_reason,
             "error": task.error,
             "dry_run": task.dry_run,
+            "phase": task.phase,
+            "no_progress_s": round(
+                max(0.0, self._elapsed(task) - task.last_progress_elapsed), 3
+            ),
             "inferences": task.inferences,
             "stale_discarded": task.stale_discarded,
+            "stale_streak": task.stale_streak,
             "history": [dict(entry) for entry in task.history],
         }
 
@@ -988,6 +1091,19 @@ class TaskManager:
                 text = text.replace(payload, "[REDACTED]")
         text = " ".join(text.split())
         return text[:200] or "action failed"
+
+
+def _client_accepts_prompt_context(client: Any) -> bool:
+    decide = getattr(client, "decide", None)
+    if decide is None:
+        return False
+    try:
+        params = inspect.signature(decide).parameters
+    except (TypeError, ValueError):
+        return False
+    if "step_count" in params and "last_action" in params:
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
 
 
 def _needs_screen_size(plan: list[Any]) -> bool:
@@ -1003,6 +1119,8 @@ def _action_payloads(action: Any) -> list[str]:
         values.append(action.text)
     if isinstance(action, ClickAction) and action.text:
         values.append(action.text)
+    if isinstance(action, OpenUrlAction) and action.url:
+        values.append(action.url)
     if isinstance(action, WaitAction) and action.condition is not None:
         for attr in ("text", "title"):
             value = getattr(action.condition, attr, None)

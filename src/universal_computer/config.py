@@ -116,7 +116,24 @@ class TkydiveVisionConfig(BaseModel):
     api_key_env: str = "TKYDIVE_VLM_API_KEY"
     request_timeout_s: float = Field(default=10.0, gt=0, le=300)
     poll_interval_s: float = Field(default=0.1, gt=0, le=5)
-    max_tokens: int = Field(default=200, ge=1, le=8192)
+    max_tokens: int = Field(default=1200, ge=1, le=8192)
+    max_consecutive_stale: int = Field(default=4, ge=1, le=100)
+    max_frame_wait_s: float = Field(default=8.0, gt=0, le=3600)
+
+
+class TkydiveBrowserConfig(BaseModel):
+    """Optional dedicated-Edge browser fast path settings for tkydive.
+
+    Only registered when ``tkydive.execute`` is true, the fake desktop is off,
+    ``browser.enabled`` is true and Playwright is installed. The browser is
+    launched on first use with a fresh temporary profile and isolated context.
+    """
+
+    enabled: bool = True
+    headless: bool = False
+    timeout_s: float = Field(default=5.0, gt=0, le=60)
+    allow_interaction: bool = False
+    batch_timeout_s: float = Field(default=30.0, gt=0, le=300)
 
 
 class TkydiveConfig(BaseModel):
@@ -131,6 +148,7 @@ class TkydiveConfig(BaseModel):
     wait_max_s: float = Field(default=60.0, gt=0, le=3600)
     max_history: int = Field(default=20, ge=1, le=200)
     vision: TkydiveVisionConfig = Field(default_factory=TkydiveVisionConfig)
+    browser: TkydiveBrowserConfig = Field(default_factory=TkydiveBrowserConfig)
 
 
 class AppConfig(BaseModel):

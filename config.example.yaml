@@ -92,4 +92,12 @@ tkydive:
     api_key_env: TKYDIVE_VLM_API_KEY
     request_timeout_s: 10
     poll_interval_s: 0.1
-    max_tokens: 200           # raise (e.g. 1200+) for reasoning vision models
+    max_tokens: 1200          # output token budget for vision replies
+    max_consecutive_stale: 4  # stop after this many stale vision results in a row
+    max_frame_wait_s: 8       # stop when no new frame arrives within this active time
+  browser:
+    enabled: true             # explicit false disables tkydive.browser registration
+    headless: false           # true is intended for tests only
+    timeout_s: 5              # short navigation/wait timeout in seconds
+    allow_interaction: false  # true enables click/fill; default read-only
+    batch_timeout_s: 30       # total duration limit for one batch call
